@@ -52,6 +52,7 @@ export const employees = pgTable("employees", {
   department: text("department"),
   email: text("email"),
   phone: text("phone"),
+  isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow(),
 }, (table) => [
   index("idx_employees_department").on(table.department),

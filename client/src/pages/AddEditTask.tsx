@@ -714,11 +714,11 @@ export default function AddEditTask() {
         (new Date(`${form.endDate}T00:00:00Z`).getTime() -
           new Date(`${form.startDate}T00:00:00Z`).getTime()) / 86400000
       );
-      if (duration < 0 || duration > 7) {
+      if (duration < 0 || duration > 21) {
         toast({
           variant: "destructive",
           title: "Validation Error",
-          description: "A new task's timeline cannot exceed 7 days.",
+          description: "A new task's timeline cannot exceed 3 weeks (21 days).",
         });
         return;
       }
@@ -1382,7 +1382,7 @@ export default function AddEditTask() {
                   max={!taskId && !editingSessionId && form.startDate
                     ? (() => {
                       const maxDate = new Date(`${form.startDate}T00:00:00Z`);
-                      maxDate.setUTCDate(maxDate.getUTCDate() + 7);
+                      maxDate.setUTCDate(maxDate.getUTCDate() + 21);
                       return maxDate.toISOString().slice(0, 10);
                     })()
                     : undefined}

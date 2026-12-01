@@ -51,6 +51,7 @@ interface Employee {
   department: string | null;
   email: string | null;
   phone: string | null;
+  isActive: boolean;
 }
 
 interface UserRow {
@@ -66,6 +67,7 @@ type SortKey = "name" | "department" | "designation";
 export default function AdminSettings() {
   const { toast } = useToast();
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [activeEmployees, setActiveEmployees] = useState<Employee[]>([]);
   const [users, setUsers] = useState<UserRow[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -73,11 +75,15 @@ export default function AdminSettings() {
   const load = async (bypassCache = false) => {
     try {
       const [empRes, userRes, deptRes] = await Promise.all([
-        apiFetch("/api/employees", { bypassCache }),
+        apiFetch("/api/employees?includeInactive=true", { bypassCache }),
         apiFetch("/api/users", { bypassCache }),
         apiFetch("/api/departments", { bypassCache }),
       ]);
-      if (empRes.ok) setEmployees(await empRes.json());
+      if (empRes.ok) {
+        const employeeRows: Employee[] = await empRes.json();
+        setEmployees(employeeRows);
+        setActiveEmployees(employeeRows.filter((employee) => employee.isActive));
+      }
       if (userRes.ok) setUsers(await userRes.json());
       if (deptRes.ok) setDepartments(await deptRes.json());
     } catch (err: any) {
@@ -122,11 +128,11 @@ export default function AdminSettings() {
         </TabsContent>
 
         <TabsContent value="departments" className="mt-4">
-          <DepartmentsTab departments={departments} employees={employees} onChanged={() => load(true)} />
+          <DepartmentsTab departments={departments} employees={activeEmployees} onChanged={() => load(true)} />
         </TabsContent>
 
         <TabsContent value="users" className="mt-4">
-          <UsersTab users={users} employees={employees} onChanged={() => load(true)} />
+          <UsersTab users={users} employees={activeEmployees} onChanged={() => load(true)} />
         </TabsContent>
 
         <TabsContent value="task-approvals" className="mt-4">
@@ -231,6 +237,7 @@ function EmployeesTab({
   const [editing, setEditing] = useState<Employee | "new" | null>(null);
   const [deleting, setDeleting] = useState<Employee | null>(null);
   const [messaging, setMessaging] = useState<Employee | null>(null);
+  const [statusChangingId, setStatusChangingId] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     let list = [...employees];
@@ -265,8 +272,35 @@ function EmployeesTab({
     }
   };
 
+  const changeActiveStatus = async (employee: Employee, isActive: boolean) => {
+    setStatusChangingId(employee.id);
+    try {
+      const res = await apiFetch(`/api/employees/${employee.id}/active`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isActive }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Failed to update employee status");
+      toast({
+        title: isActive ? "Employee activated" : "Employee deactivated",
+        description: isActive
+          ? "The employee can sign in and be selected again."
+          : "The employee has been signed out and removed from employee selections.",
+      });
+      onChanged();
+    } catch (err: any) {
+      toast({ title: "Couldn't update employee status", description: err?.message, variant: "destructive" });
+    } finally {
+      setStatusChangingId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
+      <p className="text-sm text-muted-foreground">
+        Inactive employees cannot sign in and are hidden from employee selections. Their task and project history is preserved.
+      </p>
       <div className="flex flex-col md:flex-row gap-3 items-start md:items-center justify-between">
         <div className="flex flex-col md:flex-row gap-3 flex-1 w-full">
           <div className="relative flex-1 max-w-sm">
@@ -311,6 +345,7 @@ function EmployeesTab({
                 <TableHead>Department</TableHead>
                 <TableHead>Email</TableHead>
                 <TableHead>Phone (WhatsApp)</TableHead>
+                <TableHead>Status</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -323,6 +358,19 @@ function EmployeesTab({
                   <TableCell>{e.department ? <Badge variant="outline">{e.department}</Badge> : "—"}</TableCell>
                   <TableCell>{e.email || "—"}</TableCell>
                   <TableCell>{e.phone || "—"}</TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <Badge variant={e.isActive ? "default" : "outline"}>
+                        {e.isActive ? "Active" : "Inactive"}
+                      </Badge>
+                      <Switch
+                        checked={e.isActive}
+                        disabled={statusChangingId === e.id}
+                        onCheckedChange={(isActive) => changeActiveStatus(e, isActive)}
+                        aria-label={`${e.isActive ? "Deactivate" : "Activate"} ${e.name}`}
+                      />
+                    </div>
+                  </TableCell>
                   <TableCell className="text-right space-x-1">
                     <Button
                       size="icon"
@@ -344,7 +392,7 @@ function EmployeesTab({
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} className="text-center text-muted-foreground py-8">
+                  <TableCell colSpan={8} className="text-center text-muted-foreground py-8">
                     No employees found.
                   </TableCell>
                 </TableRow>

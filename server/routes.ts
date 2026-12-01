@@ -1137,7 +1137,7 @@ export async function registerRoutes(
     }
 
     if (sess.employeeId) {
-      const empRows = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone FROM employees WHERE id = $1 LIMIT 1', [sess.employeeId]);
+      const empRows = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone, is_active as "isActive" FROM employees WHERE id = $1 LIMIT 1', [sess.employeeId]);
       if (empRows.rows.length > 0) employee = empRows.rows[0];
     }
 
@@ -1187,6 +1187,9 @@ export async function registerRoutes(
         (typeof req.query?.token === "string" ? req.query.token : null);
       const info = await getUserFromToken(token);
       if (!info) return res.status(401).json({ error: "Unauthorized" });
+      if (info.employee?.isActive === false) {
+        return res.status(401).json({ error: "This employee account is inactive" });
+      }
       req.user = info.user || null;
       req.employee = info.employee || null;
       req.session = info.session || null;
@@ -1627,13 +1630,16 @@ export async function registerRoutes(
   /* ===============================
       EMPLOYEES
   ================================ */
-  app.get("/api/employees", async (req, res) => {
+  app.get("/api/employees", requireAuth, async (req: any, res) => {
     try {
       const { department } = req.query;
       let conditions = [];
       if (department) {
         conditions.push(eq(employees.department, department as string));
       }
+      const includeInactive = req.query.includeInactive === "true" &&
+        (req.user?.role === "ADMIN" || req.employee?.empCode === "E0001");
+      if (!includeInactive) conditions.push(eq(employees.isActive, true));
 
       const rows = await db
         .select({
@@ -1644,9 +1650,10 @@ export async function registerRoutes(
           department: employees.department,
           email: employees.email,
           phone: employees.phone,
+          isActive: employees.isActive,
         })
         .from(employees)
-        .where(conditions.length > 0 ? and(...conditions) : sql`TRUE`)
+        .where(and(...conditions))
         .orderBy(employees.name);
 
       res.json(rows);
@@ -1704,10 +1711,11 @@ export async function registerRoutes(
       if (!employeeCode || !password) return res.status(400).json({ error: "employeeCode and password required" });
 
       // Lookup employee using raw query to avoid schema mismatch
-      const empRes = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone FROM employees WHERE emp_code = $1 LIMIT 1', [employeeCode]);
+      const empRes = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone, is_active as "isActive" FROM employees WHERE emp_code = $1 LIMIT 1', [employeeCode]);
       const employee = empRes.rows[0];
       debug("[LOGIN] Employee lookup result:", employee ? `Found ${employee.name}` : "Not found");
       if (!employee) return res.status(401).json({ error: "Invalid credentials" });
+      if (!employee.isActive) return res.status(403).json({ error: "This employee account is inactive" });
 
       // Find the user row linked to this employee using raw query
       const userRes = await pool.query('SELECT * FROM users WHERE employee_id = $1 LIMIT 1', [employee.id]);
@@ -2930,7 +2938,7 @@ export async function registerRoutes(
         })
         .from(projectTeamMembers)
         .innerJoin(employees, eq(projectTeamMembers.employeeId, employees.id))
-        .where(eq(projectTeamMembers.projectId, projectId));
+        .where(and(eq(projectTeamMembers.projectId, projectId), eq(employees.isActive, true)));
 
       // If no project-specific members, return all employees as fallback
       if (members.length === 0) {
@@ -2944,6 +2952,7 @@ export async function registerRoutes(
             email: employees.email
           })
           .from(employees)
+          .where(eq(employees.isActive, true))
           .orderBy(employees.name);
         return res.json(allEmps);
       }
@@ -4113,10 +4122,10 @@ export async function registerRoutes(
           (new Date(`${formattedEndDate}T00:00:00Z`).getTime() -
             new Date(`${formattedStartDate}T00:00:00Z`).getTime()) / 86400000
         );
-        if (duration < 0 || duration > 7) {
+        if (duration < 0 || duration > 21) {
           return res.status(400).json({
-            error: "Task duration cannot exceed 7 days.",
-            details: [{ field: "endDate", message: "Choose an end date within 7 days of the start date." }],
+            error: "Task duration cannot exceed 3 weeks (21 days).",
+            details: [{ field: "endDate", message: "Choose an end date within 3 weeks (21 days) of the start date." }],
           });
         }
       }
@@ -4125,11 +4134,11 @@ export async function registerRoutes(
         req.body.durationDays !== undefined &&
         req.body.durationDays !== null &&
         req.body.durationDays !== "" &&
-        (!Number.isInteger(Number(req.body.durationDays)) || Number(req.body.durationDays) < 0 || Number(req.body.durationDays) > 7)
+        (!Number.isInteger(Number(req.body.durationDays)) || Number(req.body.durationDays) < 0 || Number(req.body.durationDays) > 21)
       ) {
         return res.status(400).json({
-          error: "Task duration cannot exceed 7 days.",
-          details: [{ field: "durationDays", message: "Duration must be between 0 and 7 days." }],
+          error: "Task duration cannot exceed 3 weeks (21 days).",
+          details: [{ field: "durationDays", message: "Duration must be between 0 and 21 days." }],
         });
       }
 
@@ -8424,7 +8433,14 @@ export async function registerRoutes(
         db.select().from(projects),
         db.select().from(keySteps),
         db.select().from(projectTasks),
-        db.select({ id: employees.id, name: employees.name, empCode: employees.empCode, department: employees.department, designation: employees.designation }).from(employees),
+        db.select({
+          id: employees.id,
+          name: employees.name,
+          empCode: employees.empCode,
+          department: employees.department,
+          designation: employees.designation,
+          isActive: employees.isActive,
+        }).from(employees),
         db.select().from(projectTeamMembers),
         db.select().from(taskMembers),
       ]);
@@ -8526,7 +8542,7 @@ export async function registerRoutes(
 
       res.json({
         me: { id: meId, name: req.employee?.name || null },
-        employees: allEmployees,
+        employees: allEmployees.filter((employee) => employee.isActive),
         projects: projectsOut,
       });
     } catch (err) {
@@ -8616,6 +8632,44 @@ export async function registerRoutes(
       console.error("Employee update error:", err);
       if (err?.code === "23505") return res.status(409).json({ error: "Employee code already exists" });
       res.status(500).json({ error: "Failed to update employee" });
+    }
+  });
+
+  app.patch("/api/employees/:id/active", requireAuth, requireAdmin, async (req: any, res) => {
+    try {
+      const { id } = req.params;
+      const { isActive } = req.body || {};
+      if (typeof isActive !== "boolean") {
+        return res.status(400).json({ error: "isActive must be a boolean" });
+      }
+      if (!isActive && req.employee?.id === id) {
+        return res.status(400).json({ error: "You cannot deactivate your own employee account" });
+      }
+
+      const updated = await db.transaction(async (tx) => {
+        const [employee] = await tx
+          .update(employees)
+          .set({ isActive })
+          .where(eq(employees.id, id))
+          .returning();
+        if (!employee) return null;
+        if (!isActive) {
+          await tx.delete(sessions).where(eq(sessions.employeeId, id));
+        }
+        return employee;
+      });
+      if (!updated) return res.status(404).json({ error: "Employee not found" });
+
+      if (!isActive) {
+        for (const [token, entry] of Array.from(tokenCache.entries())) {
+          if (entry.data?.employee?.id === id) tokenCache.delete(token);
+        }
+      }
+
+      res.json(updated);
+    } catch (err) {
+      console.error("Employee activation update error:", err);
+      res.status(500).json({ error: "Failed to update employee status" });
     }
   });
 

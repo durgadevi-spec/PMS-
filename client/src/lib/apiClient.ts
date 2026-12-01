@@ -54,11 +54,20 @@ export const apiFetch = (url: string, opts?: RequestInit & { bypassCache?: boole
   const method = (opts?.method || "GET").toUpperCase();
   const isGetRequest = method === "GET";
   const shouldCache = isGetRequest && !opts?.bypassCache;
+  let requestPath = url;
+  try {
+    requestPath = new URL(url, window.location.origin).pathname;
+  } catch {
+    // Keep the original URL; malformed URLs won't match the employee routes.
+  }
+  const isEmployeeSelectionRequest =
+    requestPath === "/api/employees" || /^\/api\/projects\/[^/]+\/members$/.test(requestPath);
+  const shouldPersistCache = shouldCache && !isEmployeeSelectionRequest;
 
   apiLog(`[API] ${method} ${url}`, { hasToken: !!token, bypassCache: !!opts?.bypassCache });
 
   // Check cache for GET requests
-  if (shouldCache && cache.has(url)) {
+  if (shouldPersistCache && cache.has(url)) {
     const entry = cache.get(url)!;
     if (Date.now() - entry.timestamp < entry.ttl) {
       apiLog(`[API] Cache hit for ${url}`);
@@ -77,7 +86,7 @@ export const apiFetch = (url: string, opts?: RequestInit & { bypassCache?: boole
     // Wait for the in-flight request to complete and return a fresh Response
     // built from the cached JSON if available (avoids clone/bodyUsed races).
     return inFlightRequests.get(url)!.then(async (r) => {
-      if (cache.has(url)) {
+      if (shouldPersistCache && cache.has(url)) {
         const entry = cache.get(url)!;
         return new Response(JSON.stringify(entry.data), { status: 200, headers: { "Content-Type": "application/json" } });
       }
@@ -192,7 +201,7 @@ export const apiFetch = (url: string, opts?: RequestInit & { bypassCache?: boole
       }
 
       // Cache successful GET responses
-      if (shouldCache && response.ok && response.status === 200) {
+      if (shouldPersistCache && response.ok && response.status === 200) {
         const data = await response.clone().json().catch(() => null);
         if (data) {
           cache.set(url, {
