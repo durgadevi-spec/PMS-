@@ -580,7 +580,7 @@ export function TaskFilters({
                                                     <CommandInput placeholder="Search status..." className="h-8 text-[10px]" />
                                                     <CommandList>
                                                         <CommandGroup>
-                                                            {["all", "Not Started", "Planned", "In Progress", "Completed", "On Hold", "Cancelled"].map((s) => (
+                                                            {["all", "Pending", "Not Started", "Planned", "In Progress", "Completed", "On Hold", "Cancelled"].map((s) => (
                                                                 <CommandItem
                                                                     key={s}
                                                                     value={s}

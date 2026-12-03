@@ -3292,7 +3292,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
         let val = "";
         switch (col.id) {
           case 'serial': val = `${parentIdx + 1}.${subIdx + 1}`; break;
-          case 'taskName': val = `    \u21B3 ${s.title}`; break;
+          case 'taskName': val = `   - ${s.title}`; break;
           case 'project': val = ""; break;
           case 'keyStep': val = s.keyStepId ? (keySteps.find(k => String(k.id) === String(s.keyStepId))?.title || "") : ""; break;
           case 'period': val = s.taskPeriod || ""; break;
@@ -3406,7 +3406,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           doc.setFont("helvetica", "italic");
           doc.setFontSize(8.5);
           doc.text(
-            `Project: ${exportProjectLabel}   |   Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`,
+            `${exportProjectNames.length === 1 ? "" : `Project: ${exportProjectLabel}   |   `}Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`,
             28 + logoSize + 12, 58
           );
           return 74;
@@ -3679,7 +3679,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
         ws.getRow(1).height = 30;
 
         ws.mergeCells(2, 1, 2, headerLabels.length);
-        ws.getCell(2, 1).value = `Project: ${exportProjectLabel}   |   Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`;
+        ws.getCell(2, 1).value = `${exportProjectNames.length === 1 ? "" : `Project: ${exportProjectLabel}   |   `}Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`;
         ws.getCell(2, 1).font = { name: "Arial", italic: true, size: 10, color: { argb: EXPORT_HEX.white } };
         ws.getCell(2, 1).fill = fill(EXPORT_HEX.subband);
         ws.getCell(2, 1).alignment = { vertical: "middle", indent: 1 };
