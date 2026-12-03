@@ -3283,8 +3283,61 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
       return rowData;
     };
 
-    const regularData = regularTasks.map(mapTaskToRow);
-    const addonIssueData = addonIssueTasks.map(mapTaskToRow);
+    // Subtask row: same columns as a task row, title shown indented under its parent
+    const mapSubtaskToRow = (s: Subtask, parentIdx: number, subIdx: number) => {
+      const rowData: any[] = [];
+      const subStatus = s.status || (s.isCompleted ? "Completed" : "Planned");
+      const subProgress = s.progress != null ? s.progress : (s.isCompleted ? 100 : 0);
+      activeColumnsConfig.forEach(col => {
+        let val = "";
+        switch (col.id) {
+          case 'serial': val = `${parentIdx + 1}.${subIdx + 1}`; break;
+          case 'taskName': val = `    \u21B3 ${s.title}`; break;
+          case 'project': val = ""; break;
+          case 'keyStep': val = s.keyStepId ? (keySteps.find(k => String(k.id) === String(s.keyStepId))?.title || "") : ""; break;
+          case 'period': val = s.taskPeriod || ""; break;
+          case 'frequency': val = s.reminderFrequency || ""; break;
+          case 'assignedBy': val = s.assignerId ? (allEmployees.find((e: any) => String(e.id) === String(s.assignerId))?.name || "") : ""; break;
+          case 'taskOwner': val = s.taskOwnerId ? (allEmployees.find((e: any) => String(e.id) === String(s.taskOwnerId))?.name || "") : ""; break;
+          case 'assignees': val = (s.assignedTo || []).map(id => allEmployees.find((e: any) => String(e.id) === String(id))?.name).filter(Boolean).join(", "); break;
+          case 'ccMembers': val = (s.ccMembers || []).map(id => allEmployees.find((e: any) => String(e.id) === String(id))?.name).filter(Boolean).join(", "); break;
+          case 'tags': val = (s.tags || []).map(tag => tag.name).filter(Boolean).join(", "); break;
+          case 'startDate': val = formatDate(s.startDate || undefined) || ""; break;
+          case 'endDate': val = formatDate(s.endDate || undefined) || ""; break;
+          case 'completionDate': val = formatDate(s.completionDate || undefined) || ""; break;
+          case 'durationDays': val = s.durationDays != null ? String(s.durationDays) : ""; break;
+          case 'priority': val = s.priority || ""; break;
+          case 'status': val = subStatus; break;
+          case 'progress': val = `${subProgress}%`; break;
+          case 'remarks': val = computeRemarks(s as any); break;
+          case 'flags': {
+            const f = [];
+            if (s.isAddon) f.push("Addon");
+            if (s.isIssue) f.push("Issue");
+            val = f.join(", ");
+            break;
+          }
+        }
+        rowData.push(val);
+      });
+      return rowData;
+    };
+
+    // Each task row is followed by its subtask rows
+    type ExportRow = { data: any[]; isSub: boolean; task: Task };
+    const buildBlock = (t: Task, idx: number): ExportRow[] => [
+      { data: mapTaskToRow(t, idx), isSub: false, task: t },
+      ...getSubtasksFor(t).map((st, si) => ({ data: mapSubtaskToRow(st, idx, si), isSub: true, task: t })),
+    ];
+    const regularBlocks = regularTasks.map(buildBlock);
+    const addonIssueRows: ExportRow[] = addonIssueTasks.flatMap(buildBlock);
+
+    // Project name(s) shown in the export header
+    const exportProjectNames = Array.from(new Set(
+      filteredTasks.map(t => projects.find(p => p.id === t.projectId)?.title).filter(Boolean) as string[]
+    ));
+    const exportProjectLabel = exportProjectNames.length > 0 ? exportProjectNames.join(", ") : "N/A";
+    const exportTitle = exportProjectNames.length === 1 ? `PROJECT PLAN - ${exportProjectNames[0]}` : "PROJECT PLAN";
     const statusColIdx = activeColumnsConfig.findIndex(c => c.id === 'status');
 
     // Group regular tasks by Key Step (used as "Phase" bands, matching the reference report)
@@ -3353,7 +3406,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           doc.setFont("helvetica", "italic");
           doc.setFontSize(8.5);
           doc.text(
-            `Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`,
+            `Project: ${exportProjectLabel}   |   Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`,
             28 + logoSize + 12, 58
           );
           return 74;
@@ -3379,7 +3432,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           }
         };
 
-        let y = drawHeader("TASK LIST");
+        let y = drawHeader(exportTitle);
 
         if (phaseGroups.length === 0) {
           doc.setTextColor(120, 120, 120);
@@ -3394,7 +3447,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           if (y > pageHeight - 100) {
             drawFooter(`Page ${(doc.internal as any).getNumberOfPages()}`);
             doc.addPage();
-            y = drawHeader("TASK LIST (contd.)");
+            y = drawHeader(`${exportTitle} (contd.)`);
           }
 
           doc.setFillColor(...bandColor);
@@ -3405,7 +3458,8 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           doc.text(`Phase ${gi + 1} — ${group.name}`, margin + 6, y + 11);
           y += 16;
 
-          const body = group.taskIndexes.map(idx => regularData[idx]);
+          const groupRows = group.taskIndexes.flatMap(idx => regularBlocks[idx]);
+          const body = groupRows.map(r => r.data);
 
           autoTable(doc, {
             head: [headerLabels],
@@ -3416,7 +3470,17 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
             styles: { fontSize: 7.5, cellPadding: 4, lineColor: [225, 230, 235], lineWidth: 0.5, overflow: "linebreak" },
             headStyles: { fillColor: EXPORT_NAVY, textColor: [255, 255, 255], fontStyle: "bold" },
             alternateRowStyles: { fillColor: EXPORT_STRIPE },
-            didParseCell: statusStyleCell,
+            didParseCell: (data: any) => {
+              statusStyleCell(data);
+              if (data.section === "body" && groupRows[data.row.index]?.isSub) {
+                data.cell.styles.fontStyle = "italic";
+                data.cell.styles.fontSize = 7;
+                if (!(statusColIdx >= 0 && data.column.index === statusColIdx && EXPORT_STATUS_COLORS[data.cell.raw])) {
+                  data.cell.styles.textColor = [90, 98, 108];
+                  data.cell.styles.fillColor = [246, 248, 250];
+                }
+              }
+            },
           });
 
           y = (doc as any).lastAutoTable.finalY + 10;
@@ -3426,7 +3490,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           if (y > pageHeight - 100) {
             drawFooter(`Page ${(doc.internal as any).getNumberOfPages()}`);
             doc.addPage();
-            y = drawHeader("TASK LIST (contd.)");
+            y = drawHeader(`${exportTitle} (contd.)`);
           }
           doc.setFillColor(230, 126, 34);
           doc.rect(margin, y, pageWidth - margin * 2, 16, "F");
@@ -3438,7 +3502,7 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
 
           autoTable(doc, {
             head: [headerLabels],
-            body: addonIssueData,
+            body: addonIssueRows.map(r => r.data),
             startY: y,
             margin: { left: margin, right: margin, bottom: 30 },
             theme: "plain",
@@ -3448,10 +3512,16 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
             didParseCell: (data: any) => {
               statusStyleCell(data);
               if (data.section === "body") {
-                const task = addonIssueTasks[data.row.index];
+                const exRow = addonIssueRows[data.row.index];
+                const task = exRow?.task;
                 if (task && (statusColIdx < 0 || data.column.index !== statusColIdx)) {
                   if (task.isIssue) data.cell.styles.fillColor = [255, 235, 235];
                   else if (task.isAddon) data.cell.styles.fillColor = [255, 245, 230];
+                }
+                if (exRow?.isSub) {
+                  data.cell.styles.fontStyle = "italic";
+                  data.cell.styles.fontSize = 7;
+                  if (statusColIdx < 0 || data.column.index !== statusColIdx) data.cell.styles.textColor = [90, 98, 108];
                 }
               }
             },
@@ -3602,21 +3672,21 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
         ws.columns = activeColumnsConfig.map(c => ({ width: c.id === 'taskName' ? 32 : c.id === 'remarks' ? 20 : c.id === 'serial' ? 6 : 16 }));
 
         ws.mergeCells(1, 1, 1, headerLabels.length);
-        ws.getCell(1, 1).value = "TASK LIST";
+        ws.getCell(1, 1).value = exportTitle;
         ws.getCell(1, 1).font = { name: "Arial", bold: true, size: 16, color: { argb: EXPORT_HEX.white } };
         ws.getCell(1, 1).fill = fill(EXPORT_HEX.navy);
         ws.getCell(1, 1).alignment = { vertical: "middle", indent: 1 };
         ws.getRow(1).height = 30;
 
         ws.mergeCells(2, 1, 2, headerLabels.length);
-        ws.getCell(2, 1).value = `Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`;
+        ws.getCell(2, 1).value = `Project: ${exportProjectLabel}   |   Generated ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`;
         ws.getCell(2, 1).font = { name: "Arial", italic: true, size: 10, color: { argb: EXPORT_HEX.white } };
         ws.getCell(2, 1).fill = fill(EXPORT_HEX.subband);
         ws.getCell(2, 1).alignment = { vertical: "middle", indent: 1 };
         ws.getRow(2).height = 18;
 
         let row = 4;
-        const writePhaseSection = (title: string, bandColorHex: string, headerColorHex: string, rows: any[][], statusIdx: number, extraFillPerRow?: (rIdx: number) => string | undefined) => {
+        const writePhaseSection = (title: string, bandColorHex: string, headerColorHex: string, rows: any[][], statusIdx: number, extraFillPerRow?: (rIdx: number) => string | undefined, subFlags?: boolean[]) => {
           ws.mergeCells(row, 1, row, headerLabels.length);
           const bandCell = ws.getCell(row, 1);
           bandCell.value = title;
@@ -3639,13 +3709,17 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           rows.forEach((r, rIdx) => {
             const striped = rIdx % 2 === 1;
             const overrideFill = extraFillPerRow?.(rIdx);
+            const isSubRow = !!subFlags?.[rIdx];
             r.forEach((v, i) => {
               const cell = ws.getCell(row, i + 1);
               cell.value = v;
-              cell.font = { name: "Arial", size: 10, color: { argb: "FF212529" } };
+              cell.font = isSubRow
+                ? { name: "Arial", size: 9, italic: true, color: { argb: "FF5A626C" } }
+                : { name: "Arial", size: 10, color: { argb: "FF212529" } };
               cell.alignment = { vertical: "middle", horizontal: (i === 0 || i === statusIdx) ? "center" : "left", indent: (i === 0 || i === statusIdx) ? 0 : 1 };
               cell.border = { bottom: { style: "thin", color: { argb: "FFE1E6EB" } } };
               if (striped) cell.fill = fill(EXPORT_HEX.stripe);
+              if (isSubRow) cell.fill = fill("FFF6F8FA");
               if (overrideFill) cell.fill = fill(overrideFill);
               if (i === statusIdx && EXPORT_HEX.status[v]) {
                 cell.fill = fill(EXPORT_HEX.status[v].bg);
@@ -3659,8 +3733,8 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
         };
 
         phaseGroups.forEach((group, gi) => {
-          const rows = group.taskIndexes.map(idx => regularData[idx]);
-          writePhaseSection(`Phase ${gi + 1} — ${group.name}`, EXPORT_HEX.phases[gi % EXPORT_HEX.phases.length], EXPORT_HEX.navy, rows, statusColIdx);
+          const groupRows = group.taskIndexes.flatMap(idx => regularBlocks[idx]);
+          writePhaseSection(`Phase ${gi + 1} — ${group.name}`, EXPORT_HEX.phases[gi % EXPORT_HEX.phases.length], EXPORT_HEX.navy, groupRows.map(r => r.data), statusColIdx, undefined, groupRows.map(r => r.isSub));
         });
 
         if (addonIssueTasks.length > 0) {
@@ -3668,9 +3742,10 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
             "Add-ons & Issues",
             "FFE67E22",
             EXPORT_HEX.navy,
-            addonIssueData,
+            addonIssueRows.map(r => r.data),
             statusColIdx,
-            (rIdx) => addonIssueTasks[rIdx]?.isIssue ? "FFFFEBEB" : addonIssueTasks[rIdx]?.isAddon ? "FFFFF5E6" : undefined
+            (rIdx) => addonIssueRows[rIdx]?.task.isIssue ? "FFFFEBEB" : addonIssueRows[rIdx]?.task.isAddon ? "FFFFF5E6" : undefined,
+            addonIssueRows.map(r => r.isSub)
           );
         }
 
