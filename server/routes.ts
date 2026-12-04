@@ -1137,7 +1137,7 @@ export async function registerRoutes(
     }
 
     if (sess.employeeId) {
-      const empRows = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone, is_active as "isActive" FROM employees WHERE id = $1 LIMIT 1', [sess.employeeId]);
+      const empRows = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone FROM employees WHERE id = $1 LIMIT 1', [sess.employeeId]);
       if (empRows.rows.length > 0) employee = empRows.rows[0];
     }
 
@@ -1187,9 +1187,6 @@ export async function registerRoutes(
         (typeof req.query?.token === "string" ? req.query.token : null);
       const info = await getUserFromToken(token);
       if (!info) return res.status(401).json({ error: "Unauthorized" });
-      if (info.employee?.isActive === false) {
-        return res.status(401).json({ error: "This employee account is inactive" });
-      }
       req.user = info.user || null;
       req.employee = info.employee || null;
       req.session = info.session || null;
@@ -1630,16 +1627,13 @@ export async function registerRoutes(
   /* ===============================
       EMPLOYEES
   ================================ */
-  app.get("/api/employees", requireAuth, async (req: any, res) => {
+  app.get("/api/employees", async (req, res) => {
     try {
       const { department } = req.query;
       let conditions = [];
       if (department) {
         conditions.push(eq(employees.department, department as string));
       }
-      const includeInactive = req.query.includeInactive === "true" &&
-        (req.user?.role === "ADMIN" || req.employee?.empCode === "E0001");
-      if (!includeInactive) conditions.push(eq(employees.isActive, true));
 
       const rows = await db
         .select({
@@ -1650,10 +1644,9 @@ export async function registerRoutes(
           department: employees.department,
           email: employees.email,
           phone: employees.phone,
-          isActive: employees.isActive,
         })
         .from(employees)
-        .where(and(...conditions))
+        .where(conditions.length > 0 ? and(...conditions) : sql`TRUE`)
         .orderBy(employees.name);
 
       res.json(rows);
@@ -1711,11 +1704,10 @@ export async function registerRoutes(
       if (!employeeCode || !password) return res.status(400).json({ error: "employeeCode and password required" });
 
       // Lookup employee using raw query to avoid schema mismatch
-      const empRes = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone, is_active as "isActive" FROM employees WHERE emp_code = $1 LIMIT 1', [employeeCode]);
+      const empRes = await pool.query('SELECT id, emp_code as "empCode", name, designation, department, email, phone FROM employees WHERE emp_code = $1 LIMIT 1', [employeeCode]);
       const employee = empRes.rows[0];
       debug("[LOGIN] Employee lookup result:", employee ? `Found ${employee.name}` : "Not found");
       if (!employee) return res.status(401).json({ error: "Invalid credentials" });
-      if (!employee.isActive) return res.status(403).json({ error: "This employee account is inactive" });
 
       // Find the user row linked to this employee using raw query
       const userRes = await pool.query('SELECT * FROM users WHERE employee_id = $1 LIMIT 1', [employee.id]);
@@ -2938,7 +2930,7 @@ export async function registerRoutes(
         })
         .from(projectTeamMembers)
         .innerJoin(employees, eq(projectTeamMembers.employeeId, employees.id))
-        .where(and(eq(projectTeamMembers.projectId, projectId), eq(employees.isActive, true)));
+        .where(eq(projectTeamMembers.projectId, projectId));
 
       // If no project-specific members, return all employees as fallback
       if (members.length === 0) {
@@ -2952,7 +2944,6 @@ export async function registerRoutes(
             email: employees.email
           })
           .from(employees)
-          .where(eq(employees.isActive, true))
           .orderBy(employees.name);
         return res.json(allEmps);
       }
@@ -6284,6 +6275,126 @@ export async function registerRoutes(
     }
   });
 
+  // CONVERT SELECTED TASKS INTO SUBTASKS OF ANOTHER TASK (same project)
+  // The selected tasks are recreated as subtasks under `parentTaskId` (keeping
+  // their dates, status, owner, members, cc members and tags) and the original
+  // task rows are then removed. Runs in one transaction: all or nothing.
+  app.post("/api/tasks/convert-to-subtasks", requireAuth, async (req: any, res) => {
+    try {
+      const { parentTaskId, taskIds } = req.body || {};
+      if (!parentTaskId || typeof parentTaskId !== "string" || !Array.isArray(taskIds) || taskIds.length === 0) {
+        return res.status(400).json({ error: "parentTaskId and taskIds (non-empty array) are required" });
+      }
+      const ids: string[] = [...new Set(taskIds.map((x: any) => String(x)))];
+      if (ids.includes(parentTaskId)) {
+        return res.status(400).json({ error: "A task cannot be made a subtask of itself" });
+      }
+
+      const [parent] = await db.select().from(projectTasks).where(eq(projectTasks.id, parentTaskId));
+      if (!parent) return res.status(404).json({ error: "Parent task not found" });
+
+      const rows = await db.select().from(projectTasks).where(inArray(projectTasks.id, ids));
+      if (rows.length !== ids.length) {
+        return res.status(404).json({ error: "One or more selected tasks were not found" });
+      }
+      if (rows.some((r) => r.projectId !== parent.projectId)) {
+        return res.status(400).json({ error: "The selected tasks and the parent task must belong to the same project" });
+      }
+
+      // A task that already has subtasks (or child tasks) cannot be nested one level deeper.
+      const [withSubs, withChildren] = await Promise.all([
+        db.select({ taskId: subtasks.taskId }).from(subtasks).where(inArray(subtasks.taskId, ids)),
+        db.select({ id: projectTasks.parentTaskId }).from(projectTasks).where(inArray(projectTasks.parentTaskId, ids)),
+      ]);
+      const blockedIds = new Set<string>([
+        ...withSubs.map((r) => String(r.taskId)),
+        ...withChildren.map((r) => String(r.id)),
+      ]);
+      if (blockedIds.size > 0) {
+        const names = rows.filter((r) => blockedIds.has(r.id)).map((r) => r.taskName).join(", ");
+        return res.status(400).json({ error: `These tasks already have subtasks and cannot be moved under another task: ${names}` });
+      }
+
+      const [memberRows, ccRows, tagRows] = await Promise.all([
+        db.select().from(taskMembers).where(inArray(taskMembers.taskId, ids)),
+        db.select().from(taskCcMembers).where(inArray(taskCcMembers.taskId, ids)),
+        db.select().from(taskTags).where(inArray(taskTags.taskId, ids)),
+      ]);
+
+      const createdIds: string[] = [];
+      await db.transaction(async (tx) => {
+        for (const id of ids) {
+          const t = rows.find((r) => r.id === id)!;
+          const members = memberRows.filter((m) => m.taskId === id).map((m) => m.employeeId);
+          const ccIds = ccRows.filter((m) => m.taskId === id).map((m) => m.employeeId);
+          const tagIds = tagRows.filter((m) => m.taskId === id).map((m) => m.tagId);
+          const newId = uuidv4();
+          const statusLower = String(t.status || "").toLowerCase();
+
+          await tx.insert(subtasks).values({
+            id: newId,
+            taskId: parentTaskId,
+            title: t.taskName,
+            description: t.description || "",
+            isCompleted: statusLower === "completed" || (t.progress ?? 0) >= 100,
+            assignedTo: members[0] || null,
+            startDate: t.startDate || null,
+            endDate: t.endDate || null,
+            progress: t.progress ?? 0,
+            isAddon: !!t.isAddon,
+            isIssue: !!t.isIssue,
+            taskOwnerId: t.taskOwnerId || null,
+            priority: t.priority || "medium",
+            status: t.status || "Not Started",
+            ccMembers: ccIds,
+            keyStepId: t.keyStepId || null,
+            taskPeriod: t.taskPeriod || "custom",
+            reminderFrequency: t.reminderFrequency || "1 Time",
+            assignerId: t.assignerId || null,
+            durationDays: t.durationDays ?? null,
+            completionDate: t.completionDate || null,
+          });
+          if (members.length > 0) {
+            await tx.insert(subtaskMembers).values(members.map((employeeId) => ({ subtaskId: newId, employeeId })));
+          }
+          if (tagIds.length > 0) {
+            await tx.insert(subtaskTags).values(tagIds.map((tagId) => ({ subtaskId: newId, tagId })));
+          }
+          createdIds.push(newId);
+        }
+
+        // Remove the original task rows (task_tags / dependencies cascade in the DB).
+        await tx.delete(taskMembers).where(inArray(taskMembers.taskId, ids));
+        await tx.delete(taskCcMembers).where(inArray(taskCcMembers.taskId, ids));
+        await tx.delete(projectTasks).where(inArray(projectTasks.id, ids));
+      });
+
+      // Roll the new subtask dates up into the parent task, and refresh the
+      // key step / project timelines the removed tasks used to belong to.
+      updateParentTimeline("subtask", createdIds[0], parentTaskId).catch((err) => {
+        console.error("[convert-to-subtasks] Parent timeline update failed:", err);
+      });
+      const affectedKeyStepIds = [...new Set(rows.map((r) => r.keyStepId).filter(Boolean))];
+      const affectedProjectIds = [...new Set(rows.filter((r) => !r.keyStepId).map((r) => r.projectId).filter(Boolean))];
+      for (const ksId of affectedKeyStepIds) {
+        updateParentTimeline("keystep", ksId as string, undefined).catch((err) => {
+          console.error("[convert-to-subtasks] Key step timeline update failed:", err);
+        });
+      }
+      for (const pId of affectedProjectIds) {
+        updateParentTimeline("project", pId as string).catch((err) => {
+          console.error("[convert-to-subtasks] Project timeline update failed:", err);
+        });
+      }
+
+      res.json({ success: true, converted: createdIds.length, parentTaskId, subtaskIds: createdIds });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      console.error("Convert to subtasks error:", errorMessage);
+      res.status(500).json({ error: "Failed to convert tasks to subtasks", details: errorMessage });
+    }
+  });
+
   // BULK ASSIGN KEY STEP TO TASKS
   app.post("/api/tasks/bulk-update-keystep", requireAuth, async (req: any, res) => {
     try {
@@ -8433,14 +8544,7 @@ export async function registerRoutes(
         db.select().from(projects),
         db.select().from(keySteps),
         db.select().from(projectTasks),
-        db.select({
-          id: employees.id,
-          name: employees.name,
-          empCode: employees.empCode,
-          department: employees.department,
-          designation: employees.designation,
-          isActive: employees.isActive,
-        }).from(employees),
+        db.select({ id: employees.id, name: employees.name, empCode: employees.empCode, department: employees.department, designation: employees.designation }).from(employees),
         db.select().from(projectTeamMembers),
         db.select().from(taskMembers),
       ]);
@@ -8542,7 +8646,7 @@ export async function registerRoutes(
 
       res.json({
         me: { id: meId, name: req.employee?.name || null },
-        employees: allEmployees.filter((employee) => employee.isActive),
+        employees: allEmployees,
         projects: projectsOut,
       });
     } catch (err) {
@@ -8632,44 +8736,6 @@ export async function registerRoutes(
       console.error("Employee update error:", err);
       if (err?.code === "23505") return res.status(409).json({ error: "Employee code already exists" });
       res.status(500).json({ error: "Failed to update employee" });
-    }
-  });
-
-  app.patch("/api/employees/:id/active", requireAuth, requireAdmin, async (req: any, res) => {
-    try {
-      const { id } = req.params;
-      const { isActive } = req.body || {};
-      if (typeof isActive !== "boolean") {
-        return res.status(400).json({ error: "isActive must be a boolean" });
-      }
-      if (!isActive && req.employee?.id === id) {
-        return res.status(400).json({ error: "You cannot deactivate your own employee account" });
-      }
-
-      const updated = await db.transaction(async (tx) => {
-        const [employee] = await tx
-          .update(employees)
-          .set({ isActive })
-          .where(eq(employees.id, id))
-          .returning();
-        if (!employee) return null;
-        if (!isActive) {
-          await tx.delete(sessions).where(eq(sessions.employeeId, id));
-        }
-        return employee;
-      });
-      if (!updated) return res.status(404).json({ error: "Employee not found" });
-
-      if (!isActive) {
-        for (const [token, entry] of Array.from(tokenCache.entries())) {
-          if (entry.data?.employee?.id === id) tokenCache.delete(token);
-        }
-      }
-
-      res.json(updated);
-    } catch (err) {
-      console.error("Employee activation update error:", err);
-      res.status(500).json({ error: "Failed to update employee status" });
     }
   });
 

@@ -38,6 +38,7 @@ import {
   Hash,
   UserCog,
   Link2,
+  CornerDownRight,
 } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -1069,6 +1070,12 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
 
   // Bulk Delete
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+
+  // Convert selected tasks into subtasks of another task
+  const [convertSubtaskOpen, setConvertSubtaskOpen] = useState(false);
+  const [convertParentId, setConvertParentId] = useState<string>("");
+  const [convertSearch, setConvertSearch] = useState("");
+  const [convertSubmitting, setConvertSubmitting] = useState(false);
 
   // Bulk Key Step
   const [bulkKeyStepId, setBulkKeyStepId] = useState<string>("");
@@ -2844,6 +2851,79 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
     }
   };
 
+  // ---- Convert selected tasks into subtasks under one chosen task ----
+  // Computed only while the dialog is open, so ticking many rows never pays for it.
+  const convertSelectedSet = convertSubtaskOpen ? new Set(selectedTaskIds) : null;
+  const convertSelectedTasks = convertSelectedSet ? tasks.filter((t) => convertSelectedSet.has(t.id)) : [];
+  const convertProjectId = convertSelectedTasks[0]?.projectId;
+  const convertParentOptions = convertSelectedSet
+    ? tasks.filter(
+        (t) =>
+          convertProjectId != null &&
+          t.projectId === convertProjectId &&
+          !convertSelectedSet.has(t.id) &&
+          (convertSearch.trim() === "" || (t.taskName || "").toLowerCase().includes(convertSearch.trim().toLowerCase()))
+      )
+    : [];
+
+  const openConvertToSubtasks = () => {
+    const pickedSet = new Set(selectedTaskIds);
+    const pickedTasks = tasks.filter((t) => pickedSet.has(t.id));
+    if (pickedTasks.length === 0) return;
+    const projectIds = new Set(pickedTasks.map((t) => String(t.projectId)));
+    if (projectIds.size > 1) {
+      toast({
+        title: "Select tasks from one project only",
+        description: "Subtasks can only be moved under a task of the same project.",
+        variant: "destructive",
+      });
+      return;
+    }
+    const withSubs = pickedTasks.filter(
+      (t) => (t.subtaskCount ?? 0) > 0 || (Array.isArray(t.subtasks) && t.subtasks.length > 0)
+    );
+    if (withSubs.length > 0) {
+      toast({
+        title: "Some selected tasks already have subtasks",
+        description: `${withSubs.map((t) => t.taskName).join(", ")} — deselect them first.`,
+        variant: "destructive",
+      });
+      return;
+    }
+    setConvertParentId("");
+    setConvertSearch("");
+    setConvertSubtaskOpen(true);
+  };
+
+  const handleConvertToSubtasks = async () => {
+    if (!convertParentId || selectedTaskIds.length === 0) return;
+    setConvertSubmitting(true);
+    try {
+      const res = await apiFetch("/api/tasks/convert-to-subtasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ parentTaskId: convertParentId, taskIds: selectedTaskIds }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || "Failed to convert tasks to subtasks");
+      }
+      const parentName = tasks.find((t) => t.id === convertParentId)?.taskName || "the selected task";
+      toast({ title: `${selectedTaskIds.length} task(s) moved as subtasks under "${parentName}"` });
+      setSelectedTaskIds([]);
+      setConvertSubtaskOpen(false);
+      setConvertParentId("");
+      await refreshTasks();
+    } catch (err) {
+      toast({
+        title: err instanceof Error ? err.message : "Failed to convert tasks to subtasks",
+        variant: "destructive",
+      });
+    } finally {
+      setConvertSubmitting(false);
+    }
+  };
+
   const handleBulkDelete = async () => {
     if (selectedTaskIds.length === 0) return;
 
@@ -3353,22 +3433,40 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
     // Data for the Gantt chart view — every task (regular + addon/issue) with valid start & end dates
     const ganttTodayForDelay = new Date();
     ganttTodayForDelay.setHours(0, 0, 0, 0);
+    const buildGanttRow = (
+      keyStep: string, category: string, name: string, status: string | undefined,
+      startDate: string, endDate: string, isSub: boolean
+    ) => {
+      const endD = new Date(endDate);
+      const statusLower = (status || "").toLowerCase();
+      const isCompletedStatus = statusLower === "completed";
+      const isCancelledStatus = statusLower === "cancelled" || statusLower === "canceled";
+      return {
+        keyStep,
+        category,
+        name,
+        status,
+        start: new Date(startDate),
+        end: endD,
+        isDelayed: !isCompletedStatus && !isCancelledStatus && endD < ganttTodayForDelay,
+        isSub,
+      };
+    };
+    // Each task bar is followed by the bars of its subtasks (same Key Step group)
     const ganttTasks = filteredTasks
       .filter(t => t.startDate && t.endDate)
-      .map(t => {
-        const endD = new Date(t.endDate as string);
-        const statusLower = (t.status || "").toLowerCase();
-        const isCompletedStatus = statusLower === "completed";
-        const isCancelledStatus = statusLower === "cancelled" || statusLower === "canceled";
-        return {
-          keyStep: getKeyStepTitle(t),
-          category: getCategory(t),
-          name: t.taskName,
-          status: t.status,
-          start: new Date(t.startDate as string),
-          end: endD,
-          isDelayed: !isCompletedStatus && !isCancelledStatus && endD < ganttTodayForDelay,
-        };
+      .flatMap(t => {
+        const ks = getKeyStepTitle(t);
+        const cat = getCategory(t);
+        const parentRow = buildGanttRow(ks, cat, t.taskName, t.status, t.startDate as string, t.endDate as string, false);
+        const subRows = getSubtasksFor(t)
+          .filter(st => st.startDate && st.endDate)
+          .map(st => buildGanttRow(
+            ks, cat, `- ${st.title}`,
+            st.status || (st.isCompleted ? "Completed" : "Not Started"),
+            st.startDate as string, st.endDate as string, true
+          ));
+        return [parentRow, ...subRows];
       });
     const ganttGroups: { name: string; rows: typeof ganttTasks }[] = [];
     ganttTasks.forEach(gt => {
@@ -3574,6 +3672,8 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
           drawGanttHeaderRow();
 
           let gSl = 1;
+          let gSubN = 0;
+          let gRowN = 0;
           ganttGroups.forEach((group, gi) => {
             const bandColor = EXPORT_PHASE_COLORS[gi % EXPORT_PHASE_COLORS.length];
 
@@ -3599,7 +3699,9 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
                 gy = drawHeader("GANTT CHART (contd.)");
                 drawGanttHeaderRow();
               }
-              const striped = gSl % 2 === 0;
+              if (t.isSub) gSubN++; else gSubN = 0;
+              const striped = gRowN % 2 === 1;
+              gRowN++;
               doc.setFillColor(...(striped ? EXPORT_STRIPE : ([255, 255, 255] as [number, number, number])));
               doc.rect(margin, gy, slColW + labelColW, rowH, "F");
               for (let d = 0; d < totalDays; d++) {
@@ -3615,8 +3717,13 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
               doc.setTextColor(50, 50, 50);
               doc.setFont("helvetica", "normal");
               doc.setFontSize(7);
-              doc.text(String(gSl), margin + slColW / 2, gy + rowH / 2 + 2.5, { align: "center" });
-              doc.text(t.name, margin + slColW + 6, gy + rowH / 2 + 2.5, { maxWidth: labelColW - 10 });
+              doc.text(t.isSub ? `${gSl - 1}.${gSubN}` : String(gSl), margin + slColW / 2, gy + rowH / 2 + 2.5, { align: "center" });
+              if (t.isSub) {
+                doc.setFont("helvetica", "italic");
+                doc.setFontSize(6.5);
+                doc.setTextColor(90, 98, 108);
+              }
+              doc.text(t.name, margin + slColW + (t.isSub ? 14 : 6), gy + rowH / 2 + 2.5, { maxWidth: labelColW - (t.isSub ? 18 : 10) });
 
               const barStart = dayIndex(t.start, rangeStart);
               const barEnd = dayIndex(t.end, rangeStart);
@@ -3624,10 +3731,10 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
               doc.setFillColor(...barColor);
               const bx = chartLeft + barStart * dayW + 1;
               const bw = Math.max((barEnd - barStart + 1) * dayW - 2, 3);
-              doc.roundedRect(bx, gy + 2, bw, rowH - 4, 1.2, 1.2, "F");
+              doc.roundedRect(bx, gy + (t.isSub ? 3.5 : 2), bw, rowH - (t.isSub ? 7 : 4), 1.2, 1.2, "F");
 
               gy += rowH;
-              gSl++;
+              if (!t.isSub) gSl++;
             });
           });
 
@@ -3793,6 +3900,8 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
 
           let gRow = 3;
           let gSl = 1;
+          let gSubN = 0;
+          let gRowN = 0;
           ganttGroups.forEach((group, gi) => {
             gc.mergeCells(gRow, 1, gRow, totalCols);
             const bandCell = gc.getCell(gRow, 1);
@@ -3805,13 +3914,16 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
 
             group.rows.forEach((t, rIdx) => {
               const striped = rIdx % 2 === 1;
-              gc.getCell(gRow, 1).value = gSl++;
+              if (t.isSub) gSubN++; else gSubN = 0;
+              gc.getCell(gRow, 1).value = t.isSub ? `${gSl - 1}.${gSubN}` : gSl++;
               gc.getCell(gRow, 2).value = t.category;
               gc.getCell(gRow, 3).value = t.name;
               [1, 2, 3].forEach((c) => {
                 const cell = gc.getCell(gRow, c);
-                cell.font = { name: "Arial", size: 8, color: { argb: "FF212529" } };
-                cell.alignment = { vertical: "middle", horizontal: c === 1 ? "center" : "left", indent: c === 1 ? 0 : 1 };
+                cell.font = t.isSub
+                  ? { name: "Arial", size: 8, italic: true, color: { argb: "FF5A626C" } }
+                  : { name: "Arial", size: 8, color: { argb: "FF212529" } };
+                cell.alignment = { vertical: "middle", horizontal: c === 1 ? "center" : "left", indent: c === 1 ? 0 : (t.isSub && c === 3 ? 3 : 1) };
                 if (striped) cell.fill = fill(EXPORT_HEX.stripe);
               });
 
@@ -5480,6 +5592,15 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
                 </div>
               </PopoverContent>
             </Popover>
+
+            {/* Move selected tasks under one task as subtasks */}
+            <Button
+              variant="outline"
+              onClick={openConvertToSubtasks}
+              className="h-8 text-xs bg-white border border-slate-300 px-3"
+            >
+              <CornerDownRight className="h-3 w-3 mr-1" /> Make Subtasks
+            </Button>
 
             <div className="h-6 w-[1px] bg-amber-300 mx-2" />
 
@@ -7578,6 +7699,69 @@ export default function Tasks({ myTasksOnly = false }: TasksProps = {}) {
         description={`Are you sure you want to delete the selected ${selectedTaskIds.length} tasks? This action cannot be undone.`}
         onConfirm={handleBulkDelete}
       />
+
+      {/* MAKE SUBTASKS DIALOG */}
+      <Dialog open={convertSubtaskOpen} onOpenChange={(o) => { if (!convertSubmitting) setConvertSubtaskOpen(o); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Make {convertSelectedTasks.length} task(s) subtasks</DialogTitle>
+            <DialogDescription>
+              Choose the task{convertProjectId != null ? ` in ${projects.find((p) => String(p.id) === String(convertProjectId))?.title || "this project"}` : ""} that
+              these tasks should be placed under.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="rounded-md bg-slate-50 border border-slate-200 p-2 text-xs text-slate-600 max-h-24 overflow-y-auto">
+            <span className="font-semibold">Selected: </span>
+            {convertSelectedTasks.map((t) => t.taskName).join(", ")}
+          </div>
+
+          <Input
+            placeholder="Search tasks..."
+            value={convertSearch}
+            onChange={(e) => setConvertSearch(e.target.value)}
+            className="h-8 text-xs"
+          />
+
+          <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-md divide-y">
+            {convertParentOptions.length === 0 ? (
+              <div className="p-4 text-center text-xs text-slate-500">No other tasks available in this project.</div>
+            ) : (
+              convertParentOptions.map((t) => {
+                const active = convertParentId === t.id;
+                const ks = keySteps.find((k) => String(k.id) === String(t.keyStepId))?.title;
+                return (
+                  <button
+                    type="button"
+                    key={t.id}
+                    onClick={() => setConvertParentId(t.id)}
+                    className={`w-full text-left px-3 py-2 text-xs flex items-start gap-2 hover:bg-slate-50 ${active ? "bg-blue-50" : ""}`}
+                  >
+                    <span className={`mt-0.5 h-3.5 w-3.5 shrink-0 rounded-full border flex items-center justify-center ${active ? "border-blue-600 bg-blue-600" : "border-slate-300"}`}>
+                      {active && <Check className="h-2.5 w-2.5 text-white" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block font-medium text-slate-800 truncate">{t.taskName}</span>
+                      <span className="block text-[10px] text-slate-500 truncate">
+                        {[ks, t.status].filter(Boolean).join(" • ")}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConvertSubtaskOpen(false)} disabled={convertSubmitting}>
+              Cancel
+            </Button>
+            <Button onClick={handleConvertToSubtasks} disabled={!convertParentId || convertSubmitting}>
+              {convertSubmitting ? "Moving..." : "Move as Subtasks"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* DELAY REASON DIALOG */}
       <Dialog open={delayReasonOpen} onOpenChange={setDelayReasonOpen}>
